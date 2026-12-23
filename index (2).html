@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>I miei canali</title>
+<meta name="theme-color" content="#14161c">
+<style>
+:root{color-scheme:dark;--bg:#14161c;--panel:#1e212a;--line:#303442;--text:#eceef4;--muted:#9aa0b2;--member:#f2b84b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 "Segoe UI Variable","Segoe UI",system-ui,sans-serif}
+header{display:flex;gap:8px;align-items:center;padding:14px 24px;border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0 auto 0 0}
+h2{font-size:22px;margin:28px 0 14px}
+h2.member{color:var(--member)}
+main{padding:0 24px 48px;max-width:1600px;margin:auto}
+button,input{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 14px}
+button{cursor:pointer}
+button:hover{border-color:var(--muted)}
+:focus-visible{outline:2px solid var(--member);outline-offset:2px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:24px 16px}
+a{color:inherit;text-decoration:none}
+a img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px;background:var(--panel);display:block}
+a b{display:block;margin:8px 0 2px;font-weight:600}
+a span,p{color:var(--muted)}
+#status{margin-top:20px;white-space:pre-line}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;width:min(440px,92vw)}
+dialog label{display:block;padding:4px 0}
+#clientId{width:100%}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>I miei canali</h1>
+  <button id="choose" hidden>Canali per abbonati</button>
+  <button id="refresh" hidden>Aggiorna</button>
+  <button id="reset">Cambia ID client</button>
+</header>
+<main>
+  <section id="setup">
+    <h2>Collega il tuo account YouTube</h2>
+    <p>Incolla l’ID client di Google Cloud (finisce con .apps.googleusercontent.com), poi accedi.</p>
+    <p><input id="clientId" placeholder="ID client"></p>
+    <button id="login">Accedi con Google</button>
+  </section>
+  <p id="status" role="status"></p>
+  <section id="memberBox" hidden><h2 class="member">Per abbonati</h2><div class="grid" id="members"></div></section>
+  <section id="latestBox" hidden><h2>Ultimi video</h2><div class="grid" id="latest"></div></section>
+</main>
+<dialog id="picker">
+  <form method="dialog">
+    <p>Scegli i canali a cui sei abbonato a pagamento.</p>
+    <div id="list"></div>
+    <p><button value="save">Salva</button> <button value="no">Annulla</button></p>
+  </form>
+</dialog>
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try{ return JSON.parse(localStorage.getItem(k)) }catch{ return null } },
+  set(k,v){ try{ localStorage.setItem(k,JSON.stringify(v)) }catch{} }
+};
+let token = null, channels = [];
+$('clientId').value = store.get('clientId') || '';
+
+$('login').onclick = () => {
+  const id = $('clientId').value.trim();
+  if(!id) return say('Incolla prima l’ID client.');
+  if(!window.google) return say('Il servizio di accesso Google non si è caricato. Controlla la connessione o l’ad blocker e ricarica.');
+  store.set('clientId', id);
+  google.accounts.oauth2.initTokenClient({
+    client_id: id,
+    scope: 'https://www.googleapis.com/auth/youtube.readonly',
+    callback: r => {
+      if(r.error) return say('Accesso non riuscito: ' + r.error);
+      token = r.access_token;
+      load();
+    },
+    error_callback: e => say('Accesso non completato: ' + e.type)
+  }).requestAccessToken();
+};
+$('refresh').onclick = () => load();
+$('reset').onclick = () => { store.set('clientId',''); location.reload() };
+
+const say = t => $('status').textContent = t;
+
+async function api(path, params){
+  const res = await fetch('https://www.googleapis.com/youtube/v3/' + path + '?' + new URLSearchParams(params),
+    {headers:{Authorization:'Bearer ' + token}});
+  const data = await res.json();
+  if(!res.ok){
+    const err = new Error(data.error?.message || res.status);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+async function subscriptions(){
+  const out = [];
+  let pageToken = '';
+  do{
+    const d = await api('subscriptions', {part:'snippet', mine:true, maxResults:50, order:'alphabetical', pageToken});
+    out.push(...d.items.map(i => ({id:i.snippet.resourceId.channelId, name:i.snippet.title})));
+    pageToken = d.nextPageToken || '';
+  }while(pageToken);
+  return out;
+}
+
+// prefix "UU" = tutti i caricamenti, "UUMO" = solo per abbonati (non documentato)
+async function videos(channel, prefix, max){
+  try{
+    const d = await api('playlistItems', {part:'snippet,contentDetails', playlistId:prefix + channel.id.slice(2), maxResults:max});
+    return d.items.filter(i => i.contentDetails.videoPublishedAt).map(i => ({
+      id: i.contentDetails.videoId,
+      title: i.snippet.title,
+      channel: channel.name,
+      date: new Date(i.contentDetails.videoPublishedAt),
+      thumb: (i.snippet.thumbnails.medium || i.snippet.thumbnails.default)?.url
+    }));
+  }catch(e){
+    if(e.status === 404) return [];
+    throw e;
+  }
+}
+
+async function collect(list, prefix, max){
+  const out = [];
+  for(let i = 0; i < list.length; i += 8){
+    const parts = await Promise.all(list.slice(i, i+8).map(c => videos(c, prefix, max)));
+    out.push(...parts.flat());
+  }
+  return out.sort((a,b) => b.date - a.date);
+}
+
+function show(box, grid, items){
+  $(grid).replaceChildren(...items.map(v => {
+    const a = document.createElement('a');
+    a.href = 'https://www.youtube.com/watch?v=' + v.id;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    const img = new Image();
+    img.src = v.thumb || '';
+    img.alt = '';
+    img.loading = 'lazy';
+    const title = document.createElement('b');
+    title.textContent = v.title;
+    const meta = document.createElement('span');
+    meta.textContent = v.channel + ', ' + v.date.toLocaleDateString('it-IT', {day:'numeric', month:'long'});
+    a.append(img, title, meta);
+    return a;
+  }));
+  $(box).hidden = !items.length;
+}
+
+function memberChannels(){
+  const saved = store.get('memberIds');
+  return channels.filter(c => saved ? saved.includes(c.id) : /the\s?show/i.test(c.name));
+}
+
+async function load(){
+  $('setup').hidden = true;
+  say('Carico i tuoi video…');
+  try{
+    channels = await subscriptions();
+    $('choose').hidden = $('refresh').hidden = false;
+    const mine = memberChannels();
+    const members = await collect(mine, 'UUMO', 12);
+    show('memberBox', 'members', members.slice(0,24));
+    const ids = new Set(members.map(v => v.id));
+    const latest = await collect(channels, 'UU', 5);
+    show('latestBox', 'latest', latest.filter(v => !ids.has(v.id)).slice(0,60));
+    say(members.length ? '' : 'Nessun video per abbonati trovato. Controlla la scelta in “Canali per abbonati”.');
+  }catch(e){
+    say('Non riesco a caricare i video: ' + e.message + '\nPremi “Accedi con Google” per riprovare.');
+    $('setup').hidden = false;
+  }
+}
+
+$('choose').onclick = () => {
+  const on = new Set(memberChannels().map(c => c.id));
+  $('list').replaceChildren(...channels.map(c => {
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = c.id;
+    box.checked = on.has(c.id);
+    label.append(box, ' ' + c.name);
+    return label;
+  }));
+  $('picker').returnValue = '';
+  $('picker').showModal();
+};
+$('picker').onclose = () => {
+  if($('picker').returnValue !== 'save') return;
+  store.set('memberIds', [...$('list').querySelectorAll('input:checked')].map(i => i.value));
+  load();
+};
+</script>
+</body>
+</html>
